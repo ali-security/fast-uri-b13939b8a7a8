@@ -1,6 +1,6 @@
 'use strict'
 
-const { normalizeIPv6, removeDotSegments, recomposeAuthority, normalizeComponentEncoding, isIPv4, nonSimpleDomain } = require('./lib/utils')
+const { normalizeIPv6, removeDotSegments, recomposeAuthority, normalizePercentEncoding, normalizePathEncoding, escapePreservingEscapes, isIPv4, nonSimpleDomain } = require('./lib/utils')
 const { SCHEMES, getSchemeHandler } = require('./lib/schemes')
 
 // RFC 3986 section 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
@@ -162,14 +162,13 @@ function equal (uriA, uriB, options) {
     if (hasMalformedScheme(parse(uriA, options))) {
       return false
     }
-    uriA = unescape(uriA)
     const parsedA = parse(uriA, options)
     // A malformed IP-literal host or a malformed scheme is rejected rather than
     // compared, so it is never equal to any URI (itself included).
     if (parsedA.error === HOST_MALFORMED_ERROR || hasMalformedScheme(parsedA)) {
       return false
     }
-    uriA = serialize(normalizeComponentEncoding(parsedA, true), { ...options, skipEscape: true })
+    uriA = serialize(parsedA, options)
   } else if (typeof uriA === 'object') {
     uriA = serializeComparableComponent(uriA, options)
     if (uriA === undefined) {
@@ -181,12 +180,11 @@ function equal (uriA, uriB, options) {
     if (hasMalformedScheme(parse(uriB, options))) {
       return false
     }
-    uriB = unescape(uriB)
     const parsedB = parse(uriB, options)
     if (parsedB.error === HOST_MALFORMED_ERROR || hasMalformedScheme(parsedB)) {
       return false
     }
-    uriB = serialize(normalizeComponentEncoding(parsedB, true), { ...options, skipEscape: true })
+    uriB = serialize(parsedB, options)
   } else if (typeof uriB === 'object') {
     uriB = serializeComparableComponent(uriB, options)
     if (uriB === undefined) {
@@ -207,7 +205,7 @@ function equal (uriA, uriB, options) {
  */
 function serializeComparableComponent (component, options) {
   try {
-    return serialize(normalizeComponentEncoding(component, true), { ...options, skipEscape: true })
+    return serialize(component, options)
   } catch (e) {
     if (e instanceof TypeError && e.message === MALFORMED_SCHEME_ERROR) {
       return undefined
@@ -253,13 +251,13 @@ function serialize (cmpts, opts) {
 
   if (component.path !== undefined) {
     if (!options.skipEscape) {
-      component.path = escape(component.path)
+      component.path = escapePreservingEscapes(component.path)
 
       if (component.scheme !== undefined) {
         component.path = component.path.split('%3A').join(':')
       }
     } else {
-      component.path = unescape(component.path)
+      component.path = normalizePercentEncoding(component.path)
     }
   }
 
@@ -500,7 +498,7 @@ function parse (uri, opts) {
         }
       }
       if (parsed.path) {
-        parsed.path = escape(unescape(parsed.path))
+        parsed.path = normalizePathEncoding(parsed.path)
       }
       if (parsed.fragment) {
         parsed.fragment = encodeURI(decodeURIComponent(parsed.fragment))

@@ -12,9 +12,9 @@ const { SCHEMES, getSchemeHandler } = require('./lib/schemes')
 function normalize (uri, options) {
   if (typeof uri === 'string') {
     const parsed = parse(uri, options)
-    // A literal backslash in the authority, or a malformed authority
-    // introducer, is malformed: return the input unchanged rather than
-    // re-serializing it into a different, valid URI.
+    // A literal backslash in the authority, a malformed authority
+    // introducer, or a malformed IP-literal host is malformed: return the
+    // input unchanged rather than re-serializing it into a different, valid URI.
     if (!isMalformedAuthorityError(parsed.error)) {
       uri = /** @type {T} */ (serialize(parsed, options))
     }
@@ -35,8 +35,9 @@ function resolve (baseURI, relativeURI, options) {
   const baseParsed = parse(baseURI, schemelessOptions)
   const relativeParsed = parse(relativeURI, schemelessOptions)
   // resolve() returns a plain string with no error field, so a malformed
-  // authority (literal backslash or malformed introducer) on either side must
-  // throw rather than resolve to a URI whose host differs from Node's URL.
+  // authority (literal backslash, malformed introducer, or malformed IP-literal
+  // host) on either side must throw rather than resolve to a URI whose host
+  // differs from Node's URL.
   if (isMalformedAuthorityError(baseParsed.error)) {
     throw new Error(baseParsed.error)
   }
@@ -125,14 +126,24 @@ function resolveComponent (base, relative, options, skipNormalization) {
 function equal (uriA, uriB, options) {
   if (typeof uriA === 'string') {
     uriA = unescape(uriA)
-    uriA = serialize(normalizeComponentEncoding(parse(uriA, options), true), { ...options, skipEscape: true })
+    const parsedA = parse(uriA, options)
+    // A malformed IP-literal host is rejected rather than compared, so it is
+    // never equal to any URI (itself included).
+    if (parsedA.error === HOST_MALFORMED_ERROR) {
+      return false
+    }
+    uriA = serialize(normalizeComponentEncoding(parsedA, true), { ...options, skipEscape: true })
   } else if (typeof uriA === 'object') {
     uriA = serialize(normalizeComponentEncoding(uriA, true), { ...options, skipEscape: true })
   }
 
   if (typeof uriB === 'string') {
     uriB = unescape(uriB)
-    uriB = serialize(normalizeComponentEncoding(parse(uriB, options), true), { ...options, skipEscape: true })
+    const parsedB = parse(uriB, options)
+    if (parsedB.error === HOST_MALFORMED_ERROR) {
+      return false
+    }
+    uriB = serialize(normalizeComponentEncoding(parsedB, true), { ...options, skipEscape: true })
   } else if (typeof uriB === 'object') {
     uriB = serialize(normalizeComponentEncoding(uriB, true), { ...options, skipEscape: true })
   }
@@ -245,13 +256,16 @@ const AUTHORITY_INTRODUCER_REGION = /^(?:[^#/:?]+:)?([/\\\t\n\r]*)/
 
 const AUTHORITY_BACKSLASH_ERROR = 'URI authority must not contain a literal backslash.'
 const AUTHORITY_INTRODUCER_WHITESPACE_ERROR = 'URI authority introducer must not contain whitespace.'
+// A host carrying an IP-literal bracket that is not a valid RFC 3986 section
+// 3.2.2 IP-literal (IPv6address, optional RFC 6874 zone, or IPvFuture).
+const HOST_MALFORMED_ERROR = 'URI host is malformed.'
 
 /**
  * @param {string|undefined} error
  * @returns {boolean}
  */
 function isMalformedAuthorityError (error) {
-  return error === AUTHORITY_BACKSLASH_ERROR || error === AUTHORITY_INTRODUCER_WHITESPACE_ERROR
+  return error === AUTHORITY_BACKSLASH_ERROR || error === AUTHORITY_INTRODUCER_WHITESPACE_ERROR || error === HOST_MALFORMED_ERROR
 }
 
 /**
@@ -271,6 +285,8 @@ function parse (uri, opts) {
     query: undefined,
     fragment: undefined
   }
+
+  let malformedIPLiteral = false
 
   let isIP = false
   if (options.reference === 'suffix') {
@@ -332,9 +348,20 @@ function parse (uri, opts) {
     if (parsed.host) {
       const ipv4result = isIPv4(parsed.host)
       if (ipv4result === false) {
+        const bracketedIPLiteral = parsed.host[0] === '[' && parsed.host[parsed.host.length - 1] === ']'
+        // A bracket anywhere in the host marks an IP-literal attempt, so an
+        // unbalanced or misplaced one is malformed rather than a reg-name:
+        // "[fe80::1" or "prefix]@127.0.0.1" would otherwise fall through to the
+        // IDN/percent-decoding paths below and be repaired into a different host.
+        const hasIPLiteralBracket = parsed.host.indexOf('[') !== -1 || parsed.host.indexOf(']') !== -1
         const ipv6result = normalizeIPv6(parsed.host)
-        parsed.host = ipv6result.host.toLowerCase()
-        isIP = ipv6result.isIPV6
+        isIP = ipv6result.isIPV6 || ipv6result.isIPVFuture === true
+        malformedIPLiteral = hasIPLiteralBracket && (!bracketedIPLiteral || ipv6result.error === true)
+        parsed.host = isIP ? ipv6result.host : ipv6result.host.toLowerCase()
+
+        if (malformedIPLiteral) {
+          parsed.error = parsed.error || HOST_MALFORMED_ERROR
+        }
       } else {
         isIP = true
       }
@@ -360,7 +387,12 @@ function parse (uri, opts) {
     // check if scheme can't handle IRIs
     if (!options.unicodeSupport && (!schemeHandler || !schemeHandler.unicodeSupport)) {
       // if host component is a domain name
-      if (parsed.host && (options.domainHost || (schemeHandler && schemeHandler.domainHost)) && isIP === false && nonSimpleDomain(parsed.host)) {
+      // A malformed IP literal is never handed to the IDN conversion: it is
+      // not a domain name, and a lenient converter could "repair" it into a
+      // different, valid host (e.g. dropping an invalid zone identifier so
+      // "[fe80::1%25eth 0]" becomes "[fe80::1]"), which is exactly the silent
+      // rewrite this rejection is meant to prevent.
+      if (parsed.host && (options.domainHost || (schemeHandler && schemeHandler.domainHost)) && isIP === false && !malformedIPLiteral && nonSimpleDomain(parsed.host)) {
         // convert Unicode IDN -> ASCII IDN
         try {
           parsed.host = URL.domainToASCII(parsed.host.toLowerCase())
@@ -376,7 +408,10 @@ function parse (uri, opts) {
         if (parsed.scheme !== undefined) {
           parsed.scheme = unescape(parsed.scheme)
         }
-        if (parsed.host !== undefined) {
+        // A validated IP literal is already normalized (its zone identifier
+        // keeps its own percent-encoding) and a malformed one is preserved
+        // as-is, so only a reg-name host is percent-decoded here.
+        if (parsed.host !== undefined && !malformedIPLiteral && !isIP) {
           parsed.host = unescape(parsed.host)
         }
       }

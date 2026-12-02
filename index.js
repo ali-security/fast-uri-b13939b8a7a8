@@ -1,6 +1,6 @@
 'use strict'
 
-const { normalizeIPv6, removeDotSegments, recomposeAuthority, normalizePercentEncoding, normalizePathEncoding, escapePreservingEscapes, isIPv4, nonSimpleDomain } = require('./lib/utils')
+const { normalizeIPv6, removeDotSegments, recomposeAuthority, normalizePercentEncoding, normalizePathEncoding, escapePreservingEscapes, isIPv4, nonSimpleDomain, MALFORMED_PORT_ERROR } = require('./lib/utils')
 const { SCHEMES, getSchemeHandler } = require('./lib/schemes')
 
 // RFC 3986 section 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
@@ -199,6 +199,8 @@ function equal (uriA, uriB, options) {
  * A component object carrying a scheme that decodes to something other than a
  * valid scheme has no comparable form: fail closed instead of letting the
  * comparison succeed on a rewritten URI.
+ * The same holds for a port that is not RFC 3986 digits: it would otherwise
+ * inject authority delimiters into the serialized URI.
  * @param {import ('./types/index').URIComponent} component
  * @param {import ('./types/index').Options} options
  * @returns {string|undefined}
@@ -207,7 +209,7 @@ function serializeComparableComponent (component, options) {
   try {
     return serialize(component, options)
   } catch (e) {
-    if (e instanceof TypeError && e.message === MALFORMED_SCHEME_ERROR) {
+    if (e instanceof TypeError && (e.message === MALFORMED_SCHEME_ERROR || e.message === MALFORMED_PORT_ERROR)) {
       return undefined
     }
     throw e

@@ -3,6 +3,36 @@
 const { normalizeIPv6, removeDotSegments, recomposeAuthority, normalizeComponentEncoding, isIPv4, nonSimpleDomain } = require('./lib/utils')
 const { SCHEMES, getSchemeHandler } = require('./lib/schemes')
 
+// RFC 3986 section 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
+// The character class is intentionally ASCII-only and case-sensitive: matching
+// case-insensitively under /u would also accept the Unicode case-folding
+// look-alikes (U+212A KELVIN SIGN, U+017F LATIN SMALL LETTER LONG S).
+const VALID_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*$/u
+const MALFORMED_SCHEME_ERROR = 'URI scheme is malformed.'
+
+/**
+ * @param {string} scheme
+ * @returns {string}
+ */
+function decodeValidScheme (scheme) {
+  const decodedScheme = unescape(String(scheme))
+  if (!VALID_SCHEME.test(decodedScheme)) {
+    throw new TypeError(MALFORMED_SCHEME_ERROR)
+  }
+  return decodedScheme
+}
+
+/**
+ * parse() stores a valid scheme decoded and leaves one that does not decode to
+ * a valid RFC 3986 scheme exactly as written, so it still fails VALID_SCHEME.
+ * This does not depend on which error parse() reported first.
+ * @param {import('./types/index').URIComponent} parsed
+ * @returns {boolean}
+ */
+function hasMalformedScheme (parsed) {
+  return parsed.scheme !== undefined && !VALID_SCHEME.test(parsed.scheme)
+}
+
 /**
  * @template {import('./types/index').URIComponent|string} T
  * @param {T} uri
@@ -13,9 +43,10 @@ function normalize (uri, options) {
   if (typeof uri === 'string') {
     const parsed = parse(uri, options)
     // A literal backslash in the authority, a malformed authority
-    // introducer, or a malformed IP-literal host is malformed: return the
-    // input unchanged rather than re-serializing it into a different, valid URI.
-    if (!isMalformedAuthorityError(parsed.error)) {
+    // introducer, a malformed IP-literal host, or a scheme that does not
+    // decode to a valid RFC 3986 scheme is malformed: return the input
+    // unchanged rather than re-serializing it into a different, valid URI.
+    if (!isMalformedAuthorityError(parsed.error) && !hasMalformedScheme(parsed)) {
       uri = /** @type {T} */ (serialize(parsed, options))
     }
   } else if (typeof uri === 'object') {
@@ -36,12 +67,12 @@ function resolve (baseURI, relativeURI, options) {
   const relativeParsed = parse(relativeURI, schemelessOptions)
   // resolve() returns a plain string with no error field, so a malformed
   // authority (literal backslash, malformed introducer, or malformed IP-literal
-  // host) on either side must throw rather than resolve to a URI whose host
-  // differs from Node's URL.
-  if (isMalformedAuthorityError(baseParsed.error)) {
+  // host) or a malformed decoded scheme on either side must throw rather than
+  // resolve to a URI whose scheme or host differs from Node's URL.
+  if (isMalformedAuthorityError(baseParsed.error) || hasMalformedScheme(baseParsed)) {
     throw new Error(baseParsed.error)
   }
-  if (isMalformedAuthorityError(relativeParsed.error)) {
+  if (isMalformedAuthorityError(relativeParsed.error) || hasMalformedScheme(relativeParsed)) {
     throw new Error(relativeParsed.error)
   }
   const resolved = resolveComponent(baseParsed, relativeParsed, schemelessOptions, true)
@@ -125,30 +156,64 @@ function resolveComponent (base, relative, options, skipNormalization) {
  */
 function equal (uriA, uriB, options) {
   if (typeof uriA === 'string') {
+    // Validate the scheme as written: the whole-string unescape below would
+    // otherwise turn an encoded delimiter ("%2f%2f", "%3A", "%0d%0a") into URI
+    // syntax before parse() could reject the scheme it was hidden in.
+    if (hasMalformedScheme(parse(uriA, options))) {
+      return false
+    }
     uriA = unescape(uriA)
     const parsedA = parse(uriA, options)
-    // A malformed IP-literal host is rejected rather than compared, so it is
-    // never equal to any URI (itself included).
-    if (parsedA.error === HOST_MALFORMED_ERROR) {
+    // A malformed IP-literal host or a malformed scheme is rejected rather than
+    // compared, so it is never equal to any URI (itself included).
+    if (parsedA.error === HOST_MALFORMED_ERROR || hasMalformedScheme(parsedA)) {
       return false
     }
     uriA = serialize(normalizeComponentEncoding(parsedA, true), { ...options, skipEscape: true })
   } else if (typeof uriA === 'object') {
-    uriA = serialize(normalizeComponentEncoding(uriA, true), { ...options, skipEscape: true })
+    uriA = serializeComparableComponent(uriA, options)
+    if (uriA === undefined) {
+      return false
+    }
   }
 
   if (typeof uriB === 'string') {
+    if (hasMalformedScheme(parse(uriB, options))) {
+      return false
+    }
     uriB = unescape(uriB)
     const parsedB = parse(uriB, options)
-    if (parsedB.error === HOST_MALFORMED_ERROR) {
+    if (parsedB.error === HOST_MALFORMED_ERROR || hasMalformedScheme(parsedB)) {
       return false
     }
     uriB = serialize(normalizeComponentEncoding(parsedB, true), { ...options, skipEscape: true })
   } else if (typeof uriB === 'object') {
-    uriB = serialize(normalizeComponentEncoding(uriB, true), { ...options, skipEscape: true })
+    uriB = serializeComparableComponent(uriB, options)
+    if (uriB === undefined) {
+      return false
+    }
   }
 
   return uriA.toLowerCase() === uriB.toLowerCase()
+}
+
+/**
+ * A component object carrying a scheme that decodes to something other than a
+ * valid scheme has no comparable form: fail closed instead of letting the
+ * comparison succeed on a rewritten URI.
+ * @param {import ('./types/index').URIComponent} component
+ * @param {import ('./types/index').Options} options
+ * @returns {string|undefined}
+ */
+function serializeComparableComponent (component, options) {
+  try {
+    return serialize(normalizeComponentEncoding(component, true), { ...options, skipEscape: true })
+  } catch (e) {
+    if (e instanceof TypeError && e.message === MALFORMED_SCHEME_ERROR) {
+      return undefined
+    }
+    throw e
+  }
 }
 
 /**
@@ -176,6 +241,10 @@ function serialize (cmpts, opts) {
   const options = Object.assign({}, opts)
   const uriTokens = []
 
+  if (component.scheme) {
+    component.scheme = decodeValidScheme(component.scheme)
+  }
+
   // find scheme handler
   const schemeHandler = getSchemeHandler(options.scheme || component.scheme)
 
@@ -195,6 +264,8 @@ function serialize (cmpts, opts) {
   }
 
   if (options.reference !== 'suffix' && component.scheme) {
+    // Scheme handlers may replace the scheme during serialization.
+    component.scheme = decodeValidScheme(component.scheme)
     uriTokens.push(component.scheme, ':')
   }
 
@@ -341,6 +412,22 @@ function parse (uri, opts) {
     parsed.query = matches[7]
     parsed.fragment = matches[8]
 
+    // Decode and validate the scheme up front: percent-encoding hides
+    // delimiters ("%2f%2f" -> "//") and control characters ("%0d%0a" -> CRLF)
+    // from the parser, and decoding them later, after the authority and the
+    // scheme handler have already been resolved, lets normalization synthesize
+    // an authority or smuggle a header break into the serialized output. A
+    // scheme that does not decode to a valid RFC 3986 scheme is rejected, never
+    // rewritten.
+    if (parsed.scheme !== undefined) {
+      const decodedScheme = unescape(parsed.scheme)
+      if (VALID_SCHEME.test(decodedScheme)) {
+        parsed.scheme = decodedScheme.toLowerCase()
+      } else {
+        parsed.error = parsed.error || MALFORMED_SCHEME_ERROR
+      }
+    }
+
     // fix port number
     if (isNaN(parsed.port)) {
       parsed.port = matches[5]
@@ -405,9 +492,6 @@ function parse (uri, opts) {
 
     if (!schemeHandler || (schemeHandler && !schemeHandler.skipNormalize)) {
       if (uri.indexOf('%') !== -1) {
-        if (parsed.scheme !== undefined) {
-          parsed.scheme = unescape(parsed.scheme)
-        }
         // A validated IP literal is already normalized (its zone identifier
         // keeps its own percent-encoding) and a malformed one is preserved
         // as-is, so only a reg-name host is percent-decoded here.

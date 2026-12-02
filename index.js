@@ -11,7 +11,12 @@ const { SCHEMES, getSchemeHandler } = require('./lib/schemes')
  */
 function normalize (uri, options) {
   if (typeof uri === 'string') {
-    uri = /** @type {T} */ (serialize(parse(uri, options), options))
+    const parsed = parse(uri, options)
+    // A literal backslash in the authority is malformed: return the input
+    // unchanged rather than re-serializing it into a different, valid URI.
+    if (parsed.error !== AUTHORITY_BACKSLASH_ERROR) {
+      uri = /** @type {T} */ (serialize(parsed, options))
+    }
   } else if (typeof uri === 'object') {
     uri = /** @type {T} */ (parse(serialize(uri, options), options))
   }
@@ -213,6 +218,12 @@ function serialize (cmpts, opts) {
 
 const URI_PARSE = /^(?:([^#/:?]+):)?(?:\/\/((?:([^#/?@]*)@)?(\[[^#/?\]]+\]|[^#/:?]*)(?::(\d*))?))?([^#?]*)(?:\?([^#]*))?(?:#((?:.|[\n\r])*))?/u
 
+// Captures the authority component (between "//" and the next "/", "?" or "#"),
+// with or without a scheme prefix, for the literal-backslash rejection below.
+const AUTHORITY_PREFIX = /^(?:[^#/:?]+:)?\/\/([^/?#]*)/
+
+const AUTHORITY_BACKSLASH_ERROR = 'URI authority must not contain a literal backslash.'
+
 /**
  * @param {string} uri
  * @param {import('./types/index').Options} [opts]
@@ -238,6 +249,18 @@ function parse (uri, opts) {
     } else {
       uri = '//' + uri
     }
+  }
+
+  // A literal backslash (U+005C) is not a valid RFC 3986 URI character and is
+  // not an authority delimiter. Reject it in the authority rather than
+  // rewriting it: normalizing "\" -> "/" (WHATWG error recovery) could silently
+  // change the resource identified by an otherwise-invalid input, and lets "\"
+  // act as a host delimiter here while Node's native URL parses a different
+  // host (SSRF / redirect / origin-allowlist bypass). Percent-encoded %5C is
+  // untouched and remains valid encoded data.
+  const authorityMatch = uri.match(AUTHORITY_PREFIX)
+  if (authorityMatch !== null && authorityMatch[1].indexOf('\\') !== -1) {
+    parsed.error = AUTHORITY_BACKSLASH_ERROR
   }
 
   const matches = uri.match(URI_PARSE)

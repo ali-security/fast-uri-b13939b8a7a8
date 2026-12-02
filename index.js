@@ -1,6 +1,6 @@
 'use strict'
 
-const { normalizeIPv6, removeDotSegments, recomposeAuthority, normalizePercentEncoding, normalizePathEncoding, escapePreservingEscapes, isIPv4, nonSimpleDomain, MALFORMED_PORT_ERROR } = require('./lib/utils')
+const { normalizeIPv6, removeDotSegments, recomposeAuthority, normalizePercentEncoding, normalizePathEncoding, escapePreservingEscapes, reescapeHostDelimiters, isIPv4, nonSimpleDomain, MALFORMED_PORT_ERROR } = require('./lib/utils')
 const { SCHEMES, getSchemeHandler } = require('./lib/schemes')
 
 // RFC 3986 section 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
@@ -43,9 +43,10 @@ function normalize (uri, options) {
   if (typeof uri === 'string') {
     const parsed = parse(uri, options)
     // A literal backslash in the authority, a malformed authority
-    // introducer, a malformed IP-literal host, or a scheme that does not
-    // decode to a valid RFC 3986 scheme is malformed: return the input
-    // unchanged rather than re-serializing it into a different, valid URI.
+    // introducer, a malformed IP-literal host, a malformed authority or port,
+    // or a scheme that does not decode to a valid RFC 3986 scheme is
+    // malformed: return the input unchanged rather than re-serializing it
+    // into a different, valid URI.
     if (!isMalformedAuthorityError(parsed.error) && !hasMalformedScheme(parsed)) {
       uri = /** @type {T} */ (serialize(parsed, options))
     }
@@ -66,9 +67,10 @@ function resolve (baseURI, relativeURI, options) {
   const baseParsed = parse(baseURI, schemelessOptions)
   const relativeParsed = parse(relativeURI, schemelessOptions)
   // resolve() returns a plain string with no error field, so a malformed
-  // authority (literal backslash, malformed introducer, or malformed IP-literal
-  // host) or a malformed decoded scheme on either side must throw rather than
-  // resolve to a URI whose scheme or host differs from Node's URL.
+  // authority (literal backslash, malformed introducer, malformed IP-literal
+  // host, or malformed path/port after the authority) or a malformed decoded
+  // scheme on either side must throw rather than resolve to a URI whose
+  // scheme or host differs from Node's URL.
   if (isMalformedAuthorityError(baseParsed.error) || hasMalformedScheme(baseParsed)) {
     throw new Error(baseParsed.error)
   }
@@ -163,9 +165,10 @@ function equal (uriA, uriB, options) {
       return false
     }
     const parsedA = parse(uriA, options)
-    // A malformed IP-literal host or a malformed scheme is rejected rather than
-    // compared, so it is never equal to any URI (itself included).
-    if (parsedA.error === HOST_MALFORMED_ERROR || hasMalformedScheme(parsedA)) {
+    // A malformed IP-literal host, a malformed authority or port, or a
+    // malformed scheme is rejected rather than compared, so it is never equal
+    // to any URI (itself included).
+    if (parsedA.error === HOST_MALFORMED_ERROR || isMalformedAuthorityOrPortError(parsedA.error) || hasMalformedScheme(parsedA)) {
       return false
     }
     uriA = serialize(parsedA, options)
@@ -181,7 +184,7 @@ function equal (uriA, uriB, options) {
       return false
     }
     const parsedB = parse(uriB, options)
-    if (parsedB.error === HOST_MALFORMED_ERROR || hasMalformedScheme(parsedB)) {
+    if (parsedB.error === HOST_MALFORMED_ERROR || isMalformedAuthorityOrPortError(parsedB.error) || hasMalformedScheme(parsedB)) {
       return false
     }
     uriB = serialize(parsedB, options)
@@ -330,13 +333,43 @@ const AUTHORITY_INTRODUCER_WHITESPACE_ERROR = 'URI authority introducer must not
 // A host carrying an IP-literal bracket that is not a valid RFC 3986 section
 // 3.2.2 IP-literal (IPv6address, optional RFC 6874 zone, or IPvFuture).
 const HOST_MALFORMED_ERROR = 'URI host is malformed.'
+// An authority followed by a path that does not start with "/" (for example
+// "http://[::1]foo" or "http://example.com:80abc/path") is not valid RFC 3986
+// syntax; re-serializing it would move the stray characters into the path and
+// canonicalize the input into a different, valid URI.
+const AUTHORITY_PATH_ERROR = 'URI path must start with "/" when authority is present.'
+
+/**
+ * @param {import('./types/index').URIComponent} parsed
+ * @param {RegExpMatchArray} matches
+ * @returns {string|undefined}
+ */
+function getParseError (parsed, matches) {
+  if (matches[2] !== undefined && parsed.path && parsed.path[0] !== '/') {
+    return AUTHORITY_PATH_ERROR
+  }
+
+  if (typeof parsed.port === 'number' && (parsed.port < 0 || parsed.port > 65535)) {
+    return MALFORMED_PORT_ERROR
+  }
+
+  return undefined
+}
+
+/**
+ * @param {string|undefined} error
+ * @returns {boolean}
+ */
+function isMalformedAuthorityOrPortError (error) {
+  return error === AUTHORITY_PATH_ERROR || error === MALFORMED_PORT_ERROR
+}
 
 /**
  * @param {string|undefined} error
  * @returns {boolean}
  */
 function isMalformedAuthorityError (error) {
-  return error === AUTHORITY_BACKSLASH_ERROR || error === AUTHORITY_INTRODUCER_WHITESPACE_ERROR || error === HOST_MALFORMED_ERROR
+  return error === AUTHORITY_BACKSLASH_ERROR || error === AUTHORITY_INTRODUCER_WHITESPACE_ERROR || error === HOST_MALFORMED_ERROR || isMalformedAuthorityOrPortError(error)
 }
 
 /**
@@ -432,6 +465,12 @@ function parse (uri, opts) {
     if (isNaN(parsed.port)) {
       parsed.port = matches[5]
     }
+
+    const parseError = getParseError(parsed, matches)
+    if (parseError !== undefined) {
+      parsed.error = parsed.error || parseError
+    }
+
     if (parsed.host) {
       const ipv4result = isIPv4(parsed.host)
       if (ipv4result === false) {
@@ -495,15 +534,22 @@ function parse (uri, opts) {
         // A validated IP literal is already normalized (its zone identifier
         // keeps its own percent-encoding) and a malformed one is preserved
         // as-is, so only a reg-name host is percent-decoded here.
+        // Decode only unreserved bytes, once, and re-escape any authority
+        // delimiter so an encoded "@", ":", "/", "?" or "#" (or a nested
+        // "%25" escape) can never become live authority syntax.
         if (parsed.host !== undefined && !malformedIPLiteral && !isIP) {
-          parsed.host = unescape(parsed.host)
+          parsed.host = reescapeHostDelimiters(normalizePercentEncoding(parsed.host, true), isIP)
         }
       }
       if (parsed.path) {
         parsed.path = normalizePathEncoding(parsed.path)
       }
       if (parsed.fragment) {
-        parsed.fragment = encodeURI(decodeURIComponent(parsed.fragment))
+        try {
+          parsed.fragment = encodeURI(decodeURIComponent(parsed.fragment))
+        } catch (e) {
+          parsed.error = parsed.error || 'URI malformed'
+        }
       }
     }
 
